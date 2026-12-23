@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use gif::{ColorOutput, DecodeOptions, Decoder, DisposalMethod};
 use image_webp::WebPDecoder;
+use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
 
 use crate::config::ScaleMode;
-use crate::video::VideoMedia;
+use crate::render::D3dPresenter;
+use crate::video::{VideoFrame, VideoMedia};
 
 #[derive(Clone)]
 struct SharedBytes(Arc<Vec<u8>>);
@@ -75,9 +77,12 @@ fn is_video_path(path: &Path) -> bool {
 }
 
 impl WallpaperMedia {
-    pub fn open(path: &Path) -> Result<Self, String> {
+    pub fn open(
+        path: &Path,
+        dxgi_manager: Option<&IMFDXGIDeviceManager>,
+    ) -> Result<Self, String> {
         if is_video_path(path) {
-            let video = VideoMedia::open(path)?;
+            let video = VideoMedia::open(path, dxgi_manager)?;
             let width = video.width;
             let height = video.height;
             return Ok(Self {
@@ -92,6 +97,13 @@ impl WallpaperMedia {
         let raw = fs::read(path).map_err(|e| format!("read file failed ({}): {e}", path.display()))?;
         let bytes = SharedBytes(Arc::new(raw));
         Self::from_bytes(bytes)
+    }
+
+    pub fn is_hw_video(&self) -> bool {
+        match &self.state {
+            DecoderState::Video(v) => v.is_hw_zero_copy(),
+            _ => false,
+        }
     }
 
     #[cfg(test)]
@@ -386,18 +398,48 @@ impl WallpaperMedia {
         }
     }
 
-    pub fn render_to_bgra(&self, dst_bgra: &mut [u8], dst_w: usize, dst_h: usize, scale: ScaleMode) {
+    pub fn present_to(&self, presenter: &mut D3dPresenter, scale: ScaleMode) -> Result<(), String> {
         match &self.state {
-            DecoderState::Video(video) => blit_pixels_to_bgra(
-                video.bgra_pixels(),
-                video.width,
-                video.height,
-                true,
-                dst_bgra,
-                dst_w,
-                dst_h,
+            DecoderState::Video(video) => match video.current_frame() {
+                Some(VideoFrame::GpuTexture(tex, slice)) => {
+                    presenter.present_texture(tex, slice, video.width as u32, video.height as u32, scale)
+                }
+                Some(VideoFrame::CpuBgra(bgra)) => presenter.present_cpu_rgba_or_bgra(
+                    bgra,
+                    video.width as u32,
+                    video.height as u32,
+                    true,
+                    scale,
+                ),
+                None => Ok(()),
+            },
+            _ => presenter.present_cpu_rgba_or_bgra(
+                &self.canvas,
+                self.width as u32,
+                self.height as u32,
+                false,
                 scale,
             ),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn render_to_bgra(&self, dst_bgra: &mut [u8], dst_w: usize, dst_h: usize, scale: ScaleMode) {
+        match &self.state {
+            DecoderState::Video(video) => {
+                if let Some(VideoFrame::CpuBgra(bgra)) = video.current_frame() {
+                    blit_pixels_to_bgra(
+                        bgra,
+                        video.width,
+                        video.height,
+                        true,
+                        dst_bgra,
+                        dst_w,
+                        dst_h,
+                        scale,
+                    );
+                }
+            }
             _ => blit_pixels_to_bgra(
                 &self.canvas,
                 self.width,
@@ -518,7 +560,8 @@ fn copy_to_rgba(src: &[u8], dst: &mut [u8], w: usize, h: usize, has_alpha: bool)
     }
 }
 
-/// Scales RGBA8 or BGRA8 source directly into BGRA8 DIBSection buffer with zero intermediate allocation.
+/// Scales RGBA8 or BGRA8 source directly into BGRA8 buffer (kept for CPU unit tests).
+#[cfg(test)]
 pub fn blit_pixels_to_bgra(
     src: &[u8],
     src_w: usize,

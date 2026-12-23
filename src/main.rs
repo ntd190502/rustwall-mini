@@ -19,7 +19,7 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
 };
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetDC, ReleaseDC, PAINTSTRUCT};
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -27,20 +27,21 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostQuitMessage, RegisterClassExW, SetTimer, TranslateMessage, CW_USEDEFAULT, MSG,
-    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    PostQuitMessage, RegisterClassExW, SetTimer, TranslateMessage, CW_USEDEFAULT, HTTRANSPARENT,
+    MA_NOACTIVATE, MSG, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use config::{app_data_dir, log_path, set_autostart, Config, ScaleMode};
 use decoder::WallpaperMedia;
 use desktop::DesktopHost;
 use occlusion::is_desktop_covered;
-use render::DibPresenter;
+use render::D3dPresenter;
 use tray::{
-    pick_image_file, show_context_menu, TrayIcon, CMD_AUTOSTART, CMD_EXIT, CMD_FPS_10, CMD_FPS_15,
-    CMD_FPS_5, CMD_FPS_ORIG, CMD_OPEN_FILE, CMD_PAUSE_COVER, CMD_PAUSE_TOGGLE, CMD_SCALE_FILL,
-    CMD_SCALE_FIT, WM_TRAY_ICON,
+    pick_image_file, pick_image_file_out_of_process, show_context_menu, TrayIcon, CMD_AUTOSTART,
+    CMD_EXIT, CMD_FPS_10, CMD_FPS_15, CMD_FPS_5, CMD_FPS_ORIG, CMD_OPEN_FILE, CMD_PAUSE_COVER,
+    CMD_PAUSE_TOGGLE, CMD_SCALE_FILL, CMD_SCALE_FIT, WM_TRAY_ICON,
 };
 
 const TIMER_FRAME: usize = 1;
@@ -152,7 +153,7 @@ struct AppState {
     desktop: DesktopHost,
     wallpaper_hwnd: HWND,
     controller_hwnd: HWND,
-    presenter: DibPresenter,
+    presenter: D3dPresenter,
     media: Option<WallpaperMedia>,
     paused: bool,
     covered: bool,
@@ -170,8 +171,8 @@ where
     F: FnOnce(&mut AppState) -> R,
 {
     APP_STATE.with(|cell| {
-        // Use try_borrow_mut so re-entrant Win32 messages pumped by COM / Media Foundation /
-        // modal dialogs (e.g. WM_PAINT during MFCreateSourceReaderFromURL) never panic.
+        // Use try_borrow_mut so re-entrant Win32 messages pumped by COM / Media Foundation
+        // never trigger a RefCell BorrowMutError panic.
         let mut guard = cell.try_borrow_mut().ok()?;
         let state = guard.as_mut()?;
         Some(f(state))
@@ -191,22 +192,20 @@ impl AppState {
         }
     }
 
+    fn min_step_ms(&self) -> u32 {
+        if self.config.max_fps == 0 {
+            0
+        } else {
+            1000 / self.config.max_fps.max(1)
+        }
+    }
+
     fn clamp_delay(&self, raw_delay_ms: u32) -> u32 {
         if self.config.max_fps == 0 {
             raw_delay_ms.max(16)
         } else {
             let min_interval = (1000 / self.config.max_fps.max(1)).max(16);
             raw_delay_ms.max(min_interval)
-        }
-    }
-
-    fn paint_current_buffer(&self) {
-        unsafe {
-            let hdc = GetDC(self.wallpaper_hwnd);
-            if !hdc.is_null() {
-                self.presenter.blit_to_dc(hdc);
-                ReleaseDC(self.wallpaper_hwnd, hdc);
-            }
         }
     }
 
@@ -218,35 +217,24 @@ impl AppState {
         }
     }
 
-    fn min_step_ms(&self) -> u32 {
-        if self.config.max_fps == 0 {
-            0
-        } else {
-            1000 / self.config.max_fps.max(1)
-        }
-    }
-
     fn load_media(&mut self, path: &PathBuf) {
-        match WallpaperMedia::open(path) {
+        let mgr_cloned = self.presenter.dxgi_manager().cloned();
+        match WallpaperMedia::open(path, mgr_cloned.as_ref()) {
             Ok(mut media) => {
                 log_line(&format!(
-                    "INFO: loaded '{}' ({}x{}, static={})",
+                    "INFO: loaded '{}' ({}x{}, static={}, hw_zero_copy={})",
                     path.display(),
                     media.width,
                     media.height,
-                    media.is_static()
+                    media.is_static(),
+                    media.is_hw_video()
                 ));
                 match media.next_frame(self.min_step_ms()) {
                     Ok(info) => {
-                        let pw = self.presenter.width;
-                        let ph = self.presenter.height;
-                        media.render_to_bgra(
-                            self.presenter.buffer_mut(),
-                            pw,
-                            ph,
-                            self.config.scale,
-                        );
-                        self.paint_current_buffer();
+                        if let Err(e) = media.present_to(&mut self.presenter, self.config.scale) {
+                            log_line(&format!("ERROR: first frame present failed: {e}"));
+                            return;
+                        }
                         self.frames_rendered += 1;
                         let is_static = info.is_static;
                         let delay = self.clamp_delay(info.delay_ms);
@@ -268,15 +256,9 @@ impl AppState {
 
     fn rerender_current(&mut self) {
         if let Some(media) = self.media.as_ref() {
-            let pw = self.presenter.width;
-            let ph = self.presenter.height;
-            media.render_to_bgra(
-                self.presenter.buffer_mut(),
-                pw,
-                ph,
-                self.config.scale,
-            );
-            self.paint_current_buffer();
+            if let Err(e) = media.present_to(&mut self.presenter, self.config.scale) {
+                log_line(&format!("WARN: present_to failed: {e}"));
+            }
         }
     }
 
@@ -311,15 +293,11 @@ impl AppState {
 
         match media.next_frame(min_step_ms) {
             Ok(info) => {
-                let pw = self.presenter.width;
-                let ph = self.presenter.height;
-                media.render_to_bgra(
-                    self.presenter.buffer_mut(),
-                    pw,
-                    ph,
-                    self.config.scale,
-                );
-                self.paint_current_buffer();
+                if let Err(e) = media.present_to(&mut self.presenter, self.config.scale) {
+                    log_line(&format!("ERROR: present failed: {e}"));
+                    self.stop_frame_timer();
+                    return;
+                }
                 self.frames_rendered += 1;
                 if info.is_static {
                     self.stop_frame_timer();
@@ -336,14 +314,14 @@ impl AppState {
     }
 
     fn on_display_change(&mut self) {
-        if let Err(e) = self.desktop.attach(self.wallpaper_hwnd) {
-            log_line(&format!("WARN: re-attach on display change failed: {e}"));
+        if let Err(e) = self.desktop.reposition(self.wallpaper_hwnd) {
+            log_line(&format!("WARN: reposition on display change failed: {e}"));
             return;
         }
-        let w = self.desktop.rect.w as usize;
-        let h = self.desktop.rect.h as usize;
+        let w = self.desktop.rect.w as u32;
+        let h = self.desktop.rect.h as u32;
         if let Err(e) = self.presenter.resize(w, h) {
-            log_line(&format!("WARN: DIB resize failed: {e}"));
+            log_line(&format!("WARN: SwapChain resize failed: {e}"));
             return;
         }
         self.rerender_current();
@@ -352,12 +330,6 @@ impl AppState {
 
     fn handle_command(&mut self, cmd: usize) {
         match cmd {
-            CMD_OPEN_FILE => {
-                if let Some(path) = pick_image_file(self.controller_hwnd) {
-                    self.paused = false;
-                    self.load_media(&path);
-                }
-            }
             CMD_PAUSE_TOGGLE => {
                 self.paused = !self.paused;
                 if self.paused {
@@ -418,13 +390,12 @@ unsafe extern "system" fn wallpaper_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.is_null() {
-                with_app(|app| app.presenter.blit_to_dc(hdc));
-            }
+            BeginPaint(hwnd, &mut ps);
             EndPaint(hwnd, &ps);
             0
         }
@@ -465,7 +436,18 @@ unsafe extern "system" fn controller_wndproc(
         }
         WM_COMMAND => {
             let cmd = wparam & 0xFFFF;
-            with_app(|app| app.handle_command(cmd));
+            if cmd == CMD_OPEN_FILE {
+                // Run the file dialog out-of-process so the daemon never permanently loads
+                // 120+ File Explorer / Shell Extension DLLs into memory.
+                if let Some(path) = pick_image_file_out_of_process() {
+                    with_app(|app| {
+                        app.paused = false;
+                        app.load_media(&path);
+                    });
+                }
+            } else {
+                with_app(|app| app.handle_command(cmd));
+            }
             0
         }
         WM_DISPLAYCHANGE => {
@@ -508,6 +490,18 @@ fn register_window_class(
 }
 
 fn main() {
+    // Helper subprocess mode for picking a media file without bloating the background daemon.
+    if std::env::args().any(|a| a == "--pick-file") {
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        if let Some(path) = pick_image_file(ptr::null_mut()) {
+            let _ = writeln!(std::io::stdout(), "{}", path.to_string_lossy());
+            std::process::exit(0);
+        }
+        std::process::exit(1);
+    }
+
     let cli = parse_args();
     init_logger(cli.log_stdout);
     log_line("INFO: rustwall-mini starting");
@@ -542,10 +536,16 @@ fn main() {
     let initial_image = cli.image_path.clone().or_else(|| cfg.image_path.clone());
     let persist_config = cli.self_test_secs.is_none();
 
+    if let Err(e) = video::init_mf() {
+        log_line(&format!("FATAL: Media Foundation init failed: {e}"));
+        std::process::exit(1);
+    }
+
     let mut desktop = match DesktopHost::discover() {
         Ok(d) => d,
         Err(e) => {
             log_line(&format!("FATAL: desktop discovery failed: {e}"));
+            video::shutdown_mf();
             if !mutex_handle.is_null() {
                 unsafe { CloseHandle(mutex_handle) };
             }
@@ -566,35 +566,27 @@ fn main() {
     let hinst = unsafe { GetModuleHandleW(ptr::null()) };
     if let Err(e) = register_window_class(hinst, WALLPAPER_CLASS, wallpaper_wndproc) {
         log_line(&format!("FATAL: {e}"));
+        video::shutdown_mf();
         std::process::exit(1);
     }
     if let Err(e) = register_window_class(hinst, CONTROLLER_CLASS, controller_wndproc) {
         log_line(&format!("FATAL: {e}"));
+        video::shutdown_mf();
         std::process::exit(1);
     }
 
-    let wp_cls = to_wide_null(WALLPAPER_CLASS);
-    let wp_title = to_wide_null("RustWallMini");
-    let wallpaper_hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            wp_cls.as_ptr(),
-            wp_title.as_ptr(),
-            WS_POPUP,
-            desktop.rect.x,
-            desktop.rect.y,
-            desktop.rect.w,
-            desktop.rect.h,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            hinst,
-            ptr::null(),
-        )
+    let wallpaper_hwnd = match desktop.create_wallpaper_window(hinst, WALLPAPER_CLASS) {
+        Ok(h) => h,
+        Err(e) => {
+            log_line(&format!("FATAL: create_wallpaper_window failed: {e}"));
+            video::shutdown_mf();
+            std::process::exit(1);
+        }
     };
-    if wallpaper_hwnd.is_null() {
-        log_line("FATAL: CreateWindowExW(wallpaper) failed");
-        std::process::exit(1);
-    }
+    log_line(&format!(
+        "INFO: created wallpaper_hwnd=0x{:X} directly under parent=0x{:X}",
+        wallpaper_hwnd as usize, desktop.parent as usize
+    ));
 
     let ctrl_cls = to_wide_null(CONTROLLER_CLASS);
     let ctrl_title = to_wide_null("RustWallMiniCtrl");
@@ -617,34 +609,31 @@ fn main() {
     if controller_hwnd.is_null() {
         log_line("FATAL: CreateWindowExW(controller) failed");
         unsafe { DestroyWindow(wallpaper_hwnd) };
+        video::shutdown_mf();
         std::process::exit(1);
     }
 
-    if let Err(e) = desktop.attach(wallpaper_hwnd) {
-        log_line(&format!("FATAL: desktop attach failed: {e}"));
-        unsafe {
-            DestroyWindow(controller_hwnd);
-            DestroyWindow(wallpaper_hwnd);
-        }
-        std::process::exit(1);
-    }
-    log_line(&format!(
-        "INFO: attached wallpaper_hwnd=0x{:X} successfully",
-        wallpaper_hwnd as usize
-    ));
-
-    let presenter = match DibPresenter::new(desktop.rect.w as usize, desktop.rect.h as usize) {
+    let presenter = match D3dPresenter::new(
+        wallpaper_hwnd,
+        desktop.rect.w as u32,
+        desktop.rect.h as u32,
+    ) {
         Ok(p) => p,
         Err(e) => {
-            log_line(&format!("FATAL: DibPresenter failed: {e}"));
-            desktop.restore();
+            log_line(&format!("FATAL: D3dPresenter failed: {e}"));
             unsafe {
                 DestroyWindow(controller_hwnd);
                 DestroyWindow(wallpaper_hwnd);
             }
+            desktop::restore_desktop(desktop.progman, desktop.parent);
+            video::shutdown_mf();
             std::process::exit(1);
         }
     };
+    log_line(&format!(
+        "INFO: D3D11 + DirectComposition initialized (dxgi_manager={})",
+        presenter.dxgi_manager().is_some()
+    ));
 
     let mut tray_icon = if !cli.no_tray {
         Some(TrayIcon::add(controller_hwnd))
@@ -701,7 +690,7 @@ fn main() {
         let controller_hwnd = app.controller_hwnd;
         let progman = app.desktop.progman;
         let parent = app.desktop.parent;
-        // Drop app (and IMFSourceReader) BEFORE calling MFShutdown.
+        // Drop app (VideoMedia + D3dPresenter + IMFDXGIDeviceManager) BEFORE MFShutdown.
         drop(app);
         unsafe {
             DestroyWindow(wallpaper_hwnd);

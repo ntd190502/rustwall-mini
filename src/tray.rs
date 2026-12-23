@@ -264,3 +264,26 @@ pub fn pick_image_file(owner: HWND) -> Option<PathBuf> {
         Some(PathBuf::from(path_str))
     }
 }
+
+/// Runs the native Win32 file picker inside a short-lived helper subprocess so the 120+
+/// Explorer/Shell Extension DLLs loaded by `GetOpenFileNameW` are released immediately.
+pub fn pick_image_file_out_of_process() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let exe = std::env::current_exe().ok()?;
+    let output = std::process::Command::new(exe)
+        .arg("--pick-file")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(text))
+    }
+}

@@ -2,14 +2,16 @@ use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::{Interface, GUID, HSTRING};
+use windows::core::{GUID, HSTRING, Interface};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSourceReader,
-    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
-    MFShutdown, MFStartup, MFVideoFormat_RGB32, MFSTARTUP_FULL, MFSTARTUP_LITE,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
+    IMF2DBuffer, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
+    IMFSample, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_NV12,
+    MFVideoFormat_RGB32, MFSTARTUP_FULL, MFSTARTUP_LITE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -58,6 +60,11 @@ pub fn shutdown_mf() {
     }
 }
 
+pub enum VideoFrame<'a> {
+    GpuTexture(&'a ID3D11Texture2D, u32),
+    CpuBgra(&'a [u8]),
+}
+
 pub struct VideoMedia {
     reader: IMFSourceReader,
     pub width: usize,
@@ -65,6 +72,10 @@ pub struct VideoMedia {
     default_stride: i32,
     native_delay_ms: u32,
     last_pts_100ns: Option<i64>,
+    hw_mode: bool,
+    // Keep sample alive so the DXVA texture stays valid until the next frame.
+    current_sample: Option<IMFSample>,
+    current_tex: Option<(ID3D11Texture2D, u32)>,
     canvas_bgra: Vec<u8>,
 }
 
@@ -110,7 +121,7 @@ fn query_video_format(reader: &IMFSourceReader) -> Result<(usize, usize, i32, u3
     Ok((width, height, default_stride, native_delay_ms))
 }
 
-fn create_source_reader(path: &Path, hw_transforms: bool) -> Result<IMFSourceReader, String> {
+fn open_hw_nv12(path: &Path, dxgi_manager: &IMFDXGIDeviceManager) -> Result<VideoMedia, String> {
     let mut attrs: Option<IMFAttributes> = None;
     unsafe {
         MFCreateAttributes(&mut attrs, 2)
@@ -118,73 +129,150 @@ fn create_source_reader(path: &Path, hw_transforms: bool) -> Result<IMFSourceRea
     }
     let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned null".to_string())?;
     unsafe {
-        if hw_transforms {
-            let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-        }
+        attrs
+            .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, dxgi_manager)
+            .map_err(|e| format!("SetUnknown(D3D_MANAGER) failed: {e}"))?;
+        attrs
+            .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+            .map_err(|e| format!("SetUINT32(HW_TRANSFORMS) failed: {e}"))?;
+    }
+
+    let url = HSTRING::from(path.as_os_str());
+    let reader = unsafe {
+        MFCreateSourceReaderFromURL(&url, &attrs)
+            .map_err(|e| format!("MFCreateSourceReaderFromURL(HW) failed: {e}"))?
+    };
+
+    unsafe {
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+        reader
+            .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
+            .map_err(|e| format!("SetStreamSelection(VIDEO) failed: {e}"))?;
+
+        let out_type: IMFMediaType =
+            MFCreateMediaType().map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
+        out_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| format!("SetGUID(MAJOR_TYPE) failed: {e}"))?;
+        out_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+            .map_err(|e| format!("SetGUID(NV12) failed: {e}"))?;
+
+        reader
+            .SetCurrentMediaType(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                None,
+                &out_type,
+            )
+            .map_err(|e| format!("SetCurrentMediaType(NV12) failed: {e}"))?;
+    }
+
+    let (width, height, default_stride, native_delay_ms) = query_video_format(&reader)?;
+
+    Ok(VideoMedia {
+        reader,
+        width,
+        height,
+        default_stride,
+        native_delay_ms,
+        last_pts_100ns: None,
+        hw_mode: true,
+        current_sample: None,
+        current_tex: None,
+        canvas_bgra: Vec::new(),
+    })
+}
+
+fn open_sw_rgb32(path: &Path) -> Result<VideoMedia, String> {
+    let mut attrs: Option<IMFAttributes> = None;
+    unsafe {
+        MFCreateAttributes(&mut attrs, 2)
+            .map_err(|e| format!("MFCreateAttributes failed: {e}"))?;
+    }
+    let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned null".to_string())?;
+    unsafe {
+        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
         attrs
             .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
             .map_err(|e| format!("SetUINT32(VIDEO_PROCESSING) failed: {e}"))?;
     }
 
     let url = HSTRING::from(path.as_os_str());
-    unsafe {
+    let reader = unsafe {
         MFCreateSourceReaderFromURL(&url, &attrs)
-            .map_err(|e| format!("MFCreateSourceReaderFromURL failed: {e}"))
+            .map_err(|e| format!("MFCreateSourceReaderFromURL(SW) failed: {e}"))?
+    };
+
+    unsafe {
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+        reader
+            .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
+            .map_err(|e| format!("SetStreamSelection(VIDEO) failed: {e}"))?;
+
+        let out_type: IMFMediaType =
+            MFCreateMediaType().map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
+        out_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| format!("SetGUID(MAJOR_TYPE) failed: {e}"))?;
+        out_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|e| format!("SetGUID(RGB32) failed: {e}"))?;
+
+        reader
+            .SetCurrentMediaType(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                None,
+                &out_type,
+            )
+            .map_err(|e| format!("SetCurrentMediaType(RGB32) failed: {e}"))?;
     }
+
+    let (width, height, default_stride, native_delay_ms) = query_video_format(&reader)?;
+    let canvas_bgra = vec![0u8; width * height * 4];
+
+    Ok(VideoMedia {
+        reader,
+        width,
+        height,
+        default_stride,
+        native_delay_ms,
+        last_pts_100ns: None,
+        hw_mode: false,
+        current_sample: None,
+        current_tex: None,
+        canvas_bgra,
+    })
 }
 
 impl VideoMedia {
-    pub fn open(path: &Path) -> Result<Self, String> {
+    pub fn open(path: &Path, dxgi_manager: Option<&IMFDXGIDeviceManager>) -> Result<Self, String> {
         init_mf()?;
-
-        let reader = create_source_reader(path, true)
-            .or_else(|_| create_source_reader(path, false))?;
-
-        unsafe {
-            // Disable all streams (especially audio), keep only first video stream.
-            let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
-            reader
-                .SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)
-                .map_err(|e| format!("SetStreamSelection(VIDEO) failed: {e}"))?;
-
-            let out_type: IMFMediaType = MFCreateMediaType()
-                .map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
-            out_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|e| format!("SetGUID(MAJOR_TYPE) failed: {e}"))?;
-            out_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-                .map_err(|e| format!("SetGUID(RGB32) failed: {e}"))?;
-
-            reader
-                .SetCurrentMediaType(
-                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                    None,
-                    &out_type,
-                )
-                .map_err(|e| format!("SetCurrentMediaType(RGB32) failed: {e}"))?;
+        if let Some(mgr) = dxgi_manager {
+            if let Ok(hw) = open_hw_nv12(path, mgr) {
+                return Ok(hw);
+            }
         }
-
-        let (width, height, default_stride, native_delay_ms) = query_video_format(&reader)?;
-        let canvas_bgra = vec![0u8; width * height * 4];
-
-        Ok(Self {
-            reader,
-            width,
-            height,
-            default_stride,
-            native_delay_ms,
-            last_pts_100ns: None,
-            canvas_bgra,
-        })
+        open_sw_rgb32(path)
     }
 
-    pub fn bgra_pixels(&self) -> &[u8] {
-        &self.canvas_bgra
+    pub fn is_hw_zero_copy(&self) -> bool {
+        self.hw_mode
     }
 
-    /// Reads the next video frame into `canvas_bgra`, skipping intermediate frames when
-    /// `min_step_ms` is larger than the video's native frame interval so playback stays real-time.
+    pub fn current_frame(&self) -> Option<VideoFrame<'_>> {
+        if self.hw_mode {
+            self.current_tex
+                .as_ref()
+                .map(|(tex, slice)| VideoFrame::GpuTexture(tex, *slice))
+        } else if !self.canvas_bgra.is_empty() {
+            Some(VideoFrame::CpuBgra(&self.canvas_bgra))
+        } else {
+            None
+        }
+    }
+
+    /// Reads the next video frame, skipping intermediate frames when `min_step_ms` exceeds the
+    /// video's native frame interval so playback stays real-time under low-FPS caps.
     pub fn next_frame(&mut self, min_step_ms: u32) -> Result<u32, String> {
         let target_pts = if min_step_ms > self.native_delay_ms {
             self.last_pts_100ns
@@ -220,7 +308,9 @@ impl VideoMedia {
                 self.height = h;
                 self.default_stride = stride;
                 self.native_delay_ms = delay;
-                self.canvas_bgra.resize(w * h * 4, 0);
+                if !self.hw_mode {
+                    self.canvas_bgra.resize(w * h * 4, 0);
+                }
             }
 
             if (stream_flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
@@ -249,13 +339,47 @@ impl VideoMedia {
                 }
             }
 
-            let buf: IMFMediaBuffer = unsafe {
-                sample
-                    .ConvertToContiguousBuffer()
-                    .map_err(|e| format!("ConvertToContiguousBuffer failed: {e}"))?
-            };
+            if self.hw_mode {
+                let buf: IMFMediaBuffer = unsafe {
+                    sample
+                        .GetBufferByIndex(0)
+                        .map_err(|e| format!("GetBufferByIndex(0) failed: {e}"))?
+                };
+                let dxgi_buf: IMFDXGIBuffer = buf
+                    .cast()
+                    .map_err(|e| format!("cast IMFDXGIBuffer failed: {e}"))?;
+                let mut tex_raw: *mut core::ffi::c_void = ptr::null_mut();
+                unsafe {
+                    dxgi_buf
+                        .GetResource(&ID3D11Texture2D::IID, &mut tex_raw)
+                        .map_err(|e| format!("IMFDXGIBuffer::GetResource failed: {e}"))?;
+                }
+                if tex_raw.is_null() {
+                    return Err("IMFDXGIBuffer::GetResource returned null".to_string());
+                }
+                let tex: ID3D11Texture2D = unsafe { ID3D11Texture2D::from_raw(tex_raw) };
+                let subresource = unsafe {
+                    dxgi_buf
+                        .GetSubresourceIndex()
+                        .map_err(|e| format!("GetSubresourceIndex failed: {e}"))?
+                };
+                self.current_tex = Some((tex, subresource));
+                self.current_sample = Some(sample);
+            } else {
+                let buf: IMFMediaBuffer = unsafe {
+                    sample
+                        .ConvertToContiguousBuffer()
+                        .map_err(|e| format!("ConvertToContiguousBuffer failed: {e}"))?
+                };
+                copy_buffer_to_bgra(
+                    &buf,
+                    self.width,
+                    self.height,
+                    self.default_stride,
+                    &mut self.canvas_bgra,
+                )?;
+            }
 
-            copy_buffer_to_bgra(&buf, self.width, self.height, self.default_stride, &mut self.canvas_bgra)?;
             self.last_pts_100ns = Some(timestamp);
             return Ok(self.native_delay_ms);
         }
@@ -299,7 +423,6 @@ fn copy_buffer_to_bgra(
         }
     }
 
-    // Fallback: IMFMediaBuffer::Lock using MF_MT_DEFAULT_STRIDE
     let mut ptr_data: *mut u8 = ptr::null_mut();
     let mut cur_len: u32 = 0;
     unsafe {
@@ -351,7 +474,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use windows::Win32::Media::MediaFoundation::{
-        IMFSample, IMFSinkWriter, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+        IMFSinkWriter, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
         MFVideoFormat_H264, MF_MT_AVG_BITRATE, MF_MT_INTERLACE_MODE, MF_MT_PIXEL_ASPECT_RATIO,
     };
 
@@ -359,7 +482,13 @@ mod tests {
         ((hi as u64) << 32) | (lo as u64)
     }
 
-    pub fn generate_test_mp4(path: &Path, width: u32, height: u32, fps: u32, total_frames: u32) -> Result<(), String> {
+    pub fn generate_test_mp4(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        total_frames: u32,
+    ) -> Result<(), String> {
         init_mf()?;
         unsafe {
             let url = HSTRING::from(path.as_os_str());
@@ -368,24 +497,52 @@ mod tests {
 
             let out_mt: IMFMediaType = MFCreateMediaType()
                 .map_err(|e| format!("out MFCreateMediaType failed: {e}"))?;
-            out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
-            out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(|e| e.to_string())?;
-            out_mt.SetUINT32(&MF_MT_AVG_BITRATE, 400_000).map_err(|e| e.to_string())?;
-            out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2).map_err(|e| e.to_string())?;
-            out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height)).map_err(|e| e.to_string())?;
-            out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)).map_err(|e| e.to_string())?;
-            out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)).map_err(|e| e.to_string())?;
+            out_mt
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| e.to_string())?;
+            out_mt
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                .map_err(|e| e.to_string())?;
+            out_mt
+                .SetUINT32(&MF_MT_AVG_BITRATE, 400_000)
+                .map_err(|e| e.to_string())?;
+            out_mt
+                .SetUINT32(&MF_MT_INTERLACE_MODE, 2)
+                .map_err(|e| e.to_string())?;
+            out_mt
+                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
+                .map_err(|e| e.to_string())?;
+            out_mt
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+                .map_err(|e| e.to_string())?;
+            out_mt
+                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+                .map_err(|e| e.to_string())?;
 
-            let stream_idx = writer.AddStream(&out_mt).map_err(|e| format!("AddStream failed: {e}"))?;
+            let stream_idx = writer
+                .AddStream(&out_mt)
+                .map_err(|e| format!("AddStream failed: {e}"))?;
 
             let in_mt: IMFMediaType = MFCreateMediaType()
                 .map_err(|e| format!("in MFCreateMediaType failed: {e}"))?;
-            in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.to_string())?;
-            in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(|e| e.to_string())?;
-            in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, 2).map_err(|e| e.to_string())?;
-            in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height)).map_err(|e| e.to_string())?;
-            in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)).map_err(|e| e.to_string())?;
-            in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)).map_err(|e| e.to_string())?;
+            in_mt
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| e.to_string())?;
+            in_mt
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+                .map_err(|e| e.to_string())?;
+            in_mt
+                .SetUINT32(&MF_MT_INTERLACE_MODE, 2)
+                .map_err(|e| e.to_string())?;
+            in_mt
+                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
+                .map_err(|e| e.to_string())?;
+            in_mt
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+                .map_err(|e| e.to_string())?;
+            in_mt
+                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+                .map_err(|e| e.to_string())?;
 
             writer
                 .SetInputMediaType(stream_idx, &in_mt, None)
@@ -401,7 +558,8 @@ mod tests {
                 let buf: IMFMediaBuffer = MFCreateMemoryBuffer(frame_bytes as u32)
                     .map_err(|e| format!("MFCreateMemoryBuffer failed: {e}"))?;
                 let mut data_ptr: *mut u8 = ptr::null_mut();
-                buf.Lock(&mut data_ptr, None, None).map_err(|e| e.to_string())?;
+                buf.Lock(&mut data_ptr, None, None)
+                    .map_err(|e| e.to_string())?;
                 let slice = std::slice::from_raw_parts_mut(data_ptr, frame_bytes);
                 let (b, g, r) = if i < total_frames / 2 {
                     (220u8, 60u8, 30u8)
@@ -415,16 +573,25 @@ mod tests {
                     px[3] = 255;
                 }
                 buf.Unlock().map_err(|e| e.to_string())?;
-                buf.SetCurrentLength(frame_bytes as u32).map_err(|e| e.to_string())?;
+                buf.SetCurrentLength(frame_bytes as u32)
+                    .map_err(|e| e.to_string())?;
 
                 let sample: IMFSample = MFCreateSample().map_err(|e| e.to_string())?;
                 sample.AddBuffer(&buf).map_err(|e| e.to_string())?;
-                sample.SetSampleTime(i as i64 * dur_100ns).map_err(|e| e.to_string())?;
-                sample.SetSampleDuration(dur_100ns).map_err(|e| e.to_string())?;
-                writer.WriteSample(stream_idx, &sample).map_err(|e| e.to_string())?;
+                sample
+                    .SetSampleTime(i as i64 * dur_100ns)
+                    .map_err(|e| e.to_string())?;
+                sample
+                    .SetSampleDuration(dur_100ns)
+                    .map_err(|e| e.to_string())?;
+                writer
+                    .WriteSample(stream_idx, &sample)
+                    .map_err(|e| e.to_string())?;
             }
 
-            writer.Finalize().map_err(|e| format!("Finalize failed: {e}"))?;
+            writer
+                .Finalize()
+                .map_err(|e| format!("Finalize failed: {e}"))?;
         }
         Ok(())
     }
@@ -436,33 +603,24 @@ mod tests {
 
         generate_test_mp4(&tmp, 64, 64, 30, 30).expect("generate test mp4");
 
-        let mut video = VideoMedia::open(&tmp).expect("open test mp4");
+        let mut video = VideoMedia::open(&tmp, None).expect("open test mp4");
         assert_eq!(video.width, 64);
         assert_eq!(video.height, 64);
+        assert!(!video.is_hw_zero_copy());
 
-        let mut read_ok = 0usize;
         let mut saw_non_black = false;
-        // Read 15 frames at 100ms step (~1.5s across a 1.0s clip) -> must loop cleanly!
         for _ in 0..15 {
             let delay = video.next_frame(100).expect("read frame");
             assert!(delay >= 16);
-            let px = video.bgra_pixels();
-            if px[0] > 20 || px[1] > 20 || px[2] > 20 {
-                saw_non_black = true;
+            if let Some(VideoFrame::CpuBgra(px)) = video.current_frame() {
+                if px[0] > 20 || px[1] > 20 || px[2] > 20 {
+                    saw_non_black = true;
+                }
             }
-            read_ok += 1;
         }
-        assert_eq!(read_ok, 15);
         assert!(saw_non_black, "decoded MP4 frame should contain visible color");
 
         drop(video);
         let _ = fs::remove_file(&tmp);
-    }
-
-    #[test]
-    #[ignore]
-    fn gen_live_test_mp4() {
-        let out = std::env::var("RUSTWALL_GEN_MP4").expect("RUSTWALL_GEN_MP4 env var");
-        generate_test_mp4(Path::new(&out), 128, 128, 30, 60).expect("generate live test mp4");
     }
 }

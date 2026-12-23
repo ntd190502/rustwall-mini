@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT, WPARAM};
@@ -5,12 +6,12 @@ use windows_sys::Win32::Graphics::Gdi::{
     RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetShellWindow, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, SendMessageTimeoutW, SetLayeredWindowAttributes, SetParent, SetWindowLongW,
-    SetWindowPos, GWL_EXSTYLE, GWL_STYLE, LWA_ALPHA, SMTO_NORMAL, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    CreateWindowExW, EnumWindows, FindWindowExW, FindWindowW, GetParent, GetShellWindow,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, SendMessageTimeoutW,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BOTTOM, LWA_ALPHA,
+    SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WS_CHILD, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +124,8 @@ unsafe extern "system" fn enum_find_workerw(hwnd: HWND, lparam: LPARAM) -> i32 {
 
 impl DesktopHost {
     pub fn discover() -> Result<Self, String> {
-        let progman = find_progman().ok_or_else(|| "Progman / GetShellWindow not found".to_string())?;
+        let progman =
+            find_progman().ok_or_else(|| "Progman / GetShellWindow not found".to_string())?;
         trigger_progman(progman);
 
         let rect = virtual_screen_rect();
@@ -144,12 +146,14 @@ impl DesktopHost {
                 });
             }
 
-            // Fallback: Classic WorkerW (Win10 / Win11 <=23H2)
             let mut search = EnumSearch {
                 def_view: ptr::null_mut(),
                 workerw: ptr::null_mut(),
             };
-            EnumWindows(Some(enum_find_workerw), &mut search as *mut EnumSearch as LPARAM);
+            EnumWindows(
+                Some(enum_find_workerw),
+                &mut search as *mut EnumSearch as LPARAM,
+            );
 
             if !search.workerw.is_null() {
                 return Ok(Self {
@@ -161,7 +165,6 @@ impl DesktopHost {
                 });
             }
 
-            // Second attempt: some builds keep SHELLDLL_DefView directly under Progman without WS_EX_NOREDIRECTIONBITMAP
             if !def_view_under_progman.is_null() {
                 return Ok(Self {
                     mode: DesktopMode::RaisedDesktop,
@@ -179,77 +182,122 @@ impl DesktopHost {
         }
     }
 
-    pub fn attach(&mut self, wallpaper_hwnd: HWND) -> Result<(), String> {
-        self.rect = virtual_screen_rect();
+    fn local_coords(&self) -> (i32, i32) {
+        let mut parent_rect = RECT {
+            left: 0,
+            top: 0,
+            right: self.rect.w,
+            bottom: self.rect.h,
+        };
         unsafe {
-            let mut style = GetWindowLongW(wallpaper_hwnd, GWL_STYLE) as u32;
-            style &= !(WS_POPUP | WS_CAPTION | WS_THICKFRAME);
-            style |= WS_CHILD | WS_VISIBLE;
-            SetWindowLongW(wallpaper_hwnd, GWL_STYLE, style as i32);
-
-            let mut ex_style = GetWindowLongW(wallpaper_hwnd, GWL_EXSTYLE) as u32;
-            ex_style |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            if self.mode == DesktopMode::RaisedDesktop {
-                ex_style |= WS_EX_LAYERED;
-            }
-            SetWindowLongW(wallpaper_hwnd, GWL_EXSTYLE, ex_style as i32);
-
-            if self.mode == DesktopMode::RaisedDesktop {
-                if SetLayeredWindowAttributes(wallpaper_hwnd, 0, 255, LWA_ALPHA) == 0 {
-                    let err = GetLastError();
-                    return Err(format!("SetLayeredWindowAttributes failed: err={err}"));
-                }
-            }
-
-            let prev_parent = SetParent(wallpaper_hwnd, self.parent);
-            if prev_parent.is_null() {
-                let err = GetLastError();
-                if err != 0 {
-                    return Err(format!(
-                        "SetParent(0x{:X}, 0x{:X}) failed: err={err}",
-                        wallpaper_hwnd as usize, self.parent as usize
-                    ));
-                }
-            }
-
-            let mut parent_rect = RECT {
-                left: 0,
-                top: 0,
-                right: self.rect.w,
-                bottom: self.rect.h,
-            };
             GetWindowRect(self.parent, &mut parent_rect);
-            let local_x = self.rect.x - parent_rect.left;
-            let local_y = self.rect.y - parent_rect.top;
+        }
+        (self.rect.x - parent_rect.left, self.rect.y - parent_rect.top)
+    }
+
+    /// Creates the wallpaper window directly as a `WS_CHILD` of `Progman` (Win11 24H2/25H2
+    /// Raised Desktop) or `WorkerW` (classic), with `WS_EX_LAYERED | WS_EX_TRANSPARENT |
+    /// WS_EX_NOACTIVATE` so DirectComposition visuals composite cleanly behind desktop icons.
+    pub fn create_wallpaper_window(
+        &mut self,
+        hinst: *mut c_void,
+        class_name: &str,
+    ) -> Result<HWND, String> {
+        self.rect = virtual_screen_rect();
+        let (local_x, local_y) = self.local_coords();
+        let cls = to_wide_null(class_name);
+        let title = to_wide_null("RustWallMini");
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                cls.as_ptr(),
+                title.as_ptr(),
+                WS_CHILD,
+                local_x,
+                local_y,
+                self.rect.w,
+                self.rect.h,
+                self.parent,
+                ptr::null_mut(),
+                hinst,
+                ptr::null(),
+            );
+            if hwnd.is_null() {
+                let err = GetLastError();
+                return Err(format!(
+                    "CreateWindowExW(wallpaper child) failed: err={err} parent=0x{:X} rect=({},{},{},{})",
+                    self.parent as usize, local_x, local_y, self.rect.w, self.rect.h
+                ));
+            }
+
+            if SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0 {
+                let err = GetLastError();
+                return Err(format!("SetLayeredWindowAttributes failed: err={err}"));
+            }
 
             let insert_after = if self.mode == DesktopMode::RaisedDesktop
                 && !self.shell_def_view.is_null()
             {
                 self.shell_def_view
             } else {
-                ptr::null_mut()
+                HWND_BOTTOM
             };
 
             let ok = SetWindowPos(
-                wallpaper_hwnd,
+                hwnd,
                 insert_after,
                 local_x,
                 local_y,
                 self.rect.w,
                 self.rect.h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             if ok == 0 {
                 let err = GetLastError();
                 return Err(format!("SetWindowPos failed: err={err}"));
             }
 
-            Ok(())
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            let actual_parent = GetParent(hwnd);
+            if actual_parent != self.parent {
+                return Err(format!(
+                    "Unexpected parent after create: got=0x{:X}, expected=0x{:X}",
+                    actual_parent as usize, self.parent as usize
+                ));
+            }
+
+            Ok(hwnd)
         }
     }
 
-    pub fn restore(&self) {
-        restore_desktop(self.progman, self.parent);
+    pub fn reposition(&mut self, hwnd: HWND) -> Result<(), String> {
+        self.rect = virtual_screen_rect();
+        let (local_x, local_y) = self.local_coords();
+        let insert_after = if self.mode == DesktopMode::RaisedDesktop
+            && !self.shell_def_view.is_null()
+        {
+            self.shell_def_view
+        } else {
+            HWND_BOTTOM
+        };
+        unsafe {
+            let ok = SetWindowPos(
+                hwnd,
+                insert_after,
+                local_x,
+                local_y,
+                self.rect.w,
+                self.rect.h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            if ok == 0 {
+                let err = GetLastError();
+                return Err(format!("SetWindowPos(reposition) failed: err={err}"));
+            }
+        }
+        Ok(())
     }
 }
 
