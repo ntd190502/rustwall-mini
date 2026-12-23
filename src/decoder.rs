@@ -1,5 +1,5 @@
-use std::fs;
-use std::io::Cursor;
+use std::fs::{self, File};
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -7,6 +7,7 @@ use gif::{ColorOutput, DecodeOptions, Decoder, DisposalMethod};
 use image_webp::WebPDecoder;
 
 use crate::config::ScaleMode;
+use crate::video::VideoMedia;
 
 #[derive(Clone)]
 struct SharedBytes(Arc<Vec<u8>>);
@@ -21,6 +22,7 @@ impl AsRef<[u8]> for SharedBytes {
 enum MediaKind {
     Gif,
     AnimatedWebP,
+    Video,
     Static,
 }
 
@@ -41,20 +43,52 @@ enum DecoderState {
         frame_buf: Vec<u8>,
         has_alpha: bool,
     },
+    Video(VideoMedia),
     Static,
 }
 
 pub struct WallpaperMedia {
-    bytes: SharedBytes,
+    bytes: Option<SharedBytes>,
     kind: MediaKind,
     pub width: usize,
     pub height: usize,
-    canvas: Vec<u8>, // RGBA8
+    canvas: Vec<u8>, // RGBA8 for images/GIF/WebP; unused for Video
     state: DecoderState,
+}
+
+fn is_video_path(path: &Path) -> bool {
+    let mut header = [0u8; 16];
+    if let Ok(mut f) = File::open(path) {
+        if let Ok(n) = f.read(&mut header) {
+            if n >= 8 && &header[4..8] == b"ftyp" {
+                return true;
+            }
+        }
+    }
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("mp4" | "m4v" | "mov")
+    )
 }
 
 impl WallpaperMedia {
     pub fn open(path: &Path) -> Result<Self, String> {
+        if is_video_path(path) {
+            let video = VideoMedia::open(path)?;
+            let width = video.width;
+            let height = video.height;
+            return Ok(Self {
+                bytes: None,
+                kind: MediaKind::Video,
+                width,
+                height,
+                canvas: Vec::new(),
+                state: DecoderState::Video(video),
+            });
+        }
         let raw = fs::read(path).map_err(|e| format!("read file failed ({}): {e}", path.display()))?;
         let bytes = SharedBytes(Arc::new(raw));
         Self::from_bytes(bytes)
@@ -98,7 +132,7 @@ impl WallpaperMedia {
         }
         let canvas = vec![0u8; width * height * 4];
         Ok(Self {
-            bytes,
+            bytes: Some(bytes),
             kind: MediaKind::Gif,
             width,
             height,
@@ -130,7 +164,7 @@ impl WallpaperMedia {
                 .ok_or_else(|| "webp frame buffer size overflow".to_string())?;
             let canvas = vec![0u8; width * height * 4];
             Ok(Self {
-                bytes,
+                bytes: Some(bytes),
                 kind: MediaKind::AnimatedWebP,
                 width,
                 height,
@@ -148,7 +182,7 @@ impl WallpaperMedia {
                 .map_err(|e| format!("webp static decode failed: {e}"))?;
             let canvas = to_rgba(&raw, width, height, has_alpha);
             Ok(Self {
-                bytes,
+                bytes: Some(bytes),
                 kind: MediaKind::Static,
                 width,
                 height,
@@ -196,7 +230,7 @@ impl WallpaperMedia {
             }
         };
         Ok(Self {
-            bytes,
+            bytes: Some(bytes),
             kind: MediaKind::Static,
             width,
             height,
@@ -227,7 +261,7 @@ impl WallpaperMedia {
             other => return Err(format!("unsupported jpeg pixel format: {other:?}")),
         };
         Ok(Self {
-            bytes,
+            bytes: Some(bytes),
             kind: MediaKind::Static,
             width,
             height,
@@ -240,12 +274,21 @@ impl WallpaperMedia {
         self.kind == MediaKind::Static
     }
 
-    pub fn next_frame(&mut self) -> Result<FrameInfo, String> {
+    pub fn next_frame(&mut self, min_step_ms: u32) -> Result<FrameInfo, String> {
         match &mut self.state {
             DecoderState::Static => Ok(FrameInfo {
                 delay_ms: 0,
                 is_static: true,
             }),
+            DecoderState::Video(video) => {
+                let delay_ms = video.next_frame(min_step_ms)?;
+                self.width = video.width;
+                self.height = video.height;
+                Ok(FrameInfo {
+                    delay_ms,
+                    is_static: false,
+                })
+            }
             DecoderState::Gif {
                 decoder,
                 prev_backup,
@@ -271,7 +314,8 @@ impl WallpaperMedia {
 
                 let Some(frame) = frame_opt else {
                     // End of GIF stream -> rewind from in-memory bytes and read frame 0.
-                    *decoder = Self::new_gif_decoder(&self.bytes)?;
+                    let raw = self.bytes.as_ref().ok_or_else(|| "missing gif bytes".to_string())?;
+                    *decoder = Self::new_gif_decoder(raw)?;
                     self.canvas.fill(0);
                     *last_dispose = DisposalMethod::Any;
                     *last_rect = (0, 0, 0, 0);
@@ -318,7 +362,8 @@ impl WallpaperMedia {
                 let delay = match decoder.read_frame(frame_buf) {
                     Ok(ms) => ms,
                     Err(image_webp::DecodingError::NoMoreFrames) => {
-                        let mut fresh = WebPDecoder::new(Cursor::new(self.bytes.clone()))
+                        let raw = self.bytes.as_ref().ok_or_else(|| "missing webp bytes".to_string())?;
+                        let mut fresh = WebPDecoder::new(Cursor::new(raw.clone()))
                             .map_err(|e| format!("webp loop reopen failed: {e}"))?;
                         fresh
                             .read_frame(frame_buf)
@@ -342,15 +387,28 @@ impl WallpaperMedia {
     }
 
     pub fn render_to_bgra(&self, dst_bgra: &mut [u8], dst_w: usize, dst_h: usize, scale: ScaleMode) {
-        blit_rgba_to_bgra(
-            &self.canvas,
-            self.width,
-            self.height,
-            dst_bgra,
-            dst_w,
-            dst_h,
-            scale,
-        );
+        match &self.state {
+            DecoderState::Video(video) => blit_pixels_to_bgra(
+                video.bgra_pixels(),
+                video.width,
+                video.height,
+                true,
+                dst_bgra,
+                dst_w,
+                dst_h,
+                scale,
+            ),
+            _ => blit_pixels_to_bgra(
+                &self.canvas,
+                self.width,
+                self.height,
+                false,
+                dst_bgra,
+                dst_w,
+                dst_h,
+                scale,
+            ),
+        }
     }
 }
 
@@ -460,11 +518,12 @@ fn copy_to_rgba(src: &[u8], dst: &mut [u8], w: usize, h: usize, has_alpha: bool)
     }
 }
 
-/// Scales RGBA8 source directly into BGRA8 DIBSection buffer with zero intermediate allocation.
-pub fn blit_rgba_to_bgra(
-    src_rgba: &[u8],
+/// Scales RGBA8 or BGRA8 source directly into BGRA8 DIBSection buffer with zero intermediate allocation.
+pub fn blit_pixels_to_bgra(
+    src: &[u8],
     src_w: usize,
     src_h: usize,
+    src_is_bgra: bool,
     dst_bgra: &mut [u8],
     dst_w: usize,
     dst_h: usize,
@@ -473,7 +532,7 @@ pub fn blit_rgba_to_bgra(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return;
     }
-    if dst_bgra.len() < dst_w * dst_h * 4 || src_rgba.len() < src_w * src_h * 4 {
+    if dst_bgra.len() < dst_w * dst_h * 4 || src.len() < src_w * src_h * 4 {
         return;
     }
 
@@ -518,14 +577,19 @@ pub fn blit_rgba_to_bgra(
         && src_crop_w == src_w
         && src_crop_h == src_h
     {
-        for y in 0..dst_h {
-            let row = y * dst_w * 4;
-            for x in 0..dst_w {
-                let i = row + x * 4;
-                dst_bgra[i] = src_rgba[i + 2];
-                dst_bgra[i + 1] = src_rgba[i + 1];
-                dst_bgra[i + 2] = src_rgba[i];
-                dst_bgra[i + 3] = 255;
+        if src_is_bgra {
+            let len = dst_w * dst_h * 4;
+            dst_bgra[..len].copy_from_slice(&src[..len]);
+        } else {
+            for y in 0..dst_h {
+                let row = y * dst_w * 4;
+                for x in 0..dst_w {
+                    let i = row + x * 4;
+                    dst_bgra[i] = src[i + 2];
+                    dst_bgra[i + 1] = src[i + 1];
+                    dst_bgra[i + 2] = src[i];
+                    dst_bgra[i + 3] = 255;
+                }
             }
         }
         return;
@@ -575,26 +639,32 @@ pub fn blit_rgba_to_bgra(
             let w01 = (iwx as u64 * wy as u64) >> 16;
             let w11 = (wx as u64 * wy as u64) >> 16;
 
-            let r = (src_rgba[p00] as u64 * w00
-                + src_rgba[p10] as u64 * w10
-                + src_rgba[p01] as u64 * w01
-                + src_rgba[p11] as u64 * w11)
+            let c0 = (src[p00] as u64 * w00
+                + src[p10] as u64 * w10
+                + src[p01] as u64 * w01
+                + src[p11] as u64 * w11)
                 >> 16;
-            let g = (src_rgba[p00 + 1] as u64 * w00
-                + src_rgba[p10 + 1] as u64 * w10
-                + src_rgba[p01 + 1] as u64 * w01
-                + src_rgba[p11 + 1] as u64 * w11)
+            let c1 = (src[p00 + 1] as u64 * w00
+                + src[p10 + 1] as u64 * w10
+                + src[p01 + 1] as u64 * w01
+                + src[p11 + 1] as u64 * w11)
                 >> 16;
-            let b = (src_rgba[p00 + 2] as u64 * w00
-                + src_rgba[p10 + 2] as u64 * w10
-                + src_rgba[p01 + 2] as u64 * w01
-                + src_rgba[p11 + 2] as u64 * w11)
+            let c2 = (src[p00 + 2] as u64 * w00
+                + src[p10 + 2] as u64 * w10
+                + src[p01 + 2] as u64 * w01
+                + src[p11 + 2] as u64 * w11)
                 >> 16;
 
             let di = dst_row + dx * 4;
-            dst_bgra[di] = b as u8;
-            dst_bgra[di + 1] = g as u8;
-            dst_bgra[di + 2] = r as u8;
+            if src_is_bgra {
+                dst_bgra[di] = c0 as u8;
+                dst_bgra[di + 1] = c1 as u8;
+                dst_bgra[di + 2] = c2 as u8;
+            } else {
+                dst_bgra[di] = c2 as u8;
+                dst_bgra[di + 1] = c1 as u8;
+                dst_bgra[di + 2] = c0 as u8;
+            }
             dst_bgra[di + 3] = 255;
         }
     }
@@ -629,21 +699,21 @@ mod tests {
         let mut media = WallpaperMedia::from_vec(data).unwrap();
         assert!(!media.is_static());
 
-        let f1 = media.next_frame().unwrap();
+        let f1 = media.next_frame(0).unwrap();
         assert_eq!(f1.delay_ms, 100);
         let mut bgra = vec![0u8; 4 * 4 * 4];
         media.render_to_bgra(&mut bgra, 4, 4, ScaleMode::Fill);
         assert_eq!(bgra[2], 255); // R
         assert_eq!(bgra[0], 0);   // B
 
-        let f2 = media.next_frame().unwrap();
+        let f2 = media.next_frame(0).unwrap();
         assert_eq!(f2.delay_ms, 100);
         media.render_to_bgra(&mut bgra, 4, 4, ScaleMode::Fill);
         assert_eq!(bgra[0], 255); // B
         assert_eq!(bgra[2], 0);   // R
 
         // Loop back to frame 1
-        let f3 = media.next_frame().unwrap();
+        let f3 = media.next_frame(0).unwrap();
         assert_eq!(f3.delay_ms, 100);
         media.render_to_bgra(&mut bgra, 4, 4, ScaleMode::Fill);
         assert_eq!(bgra[2], 255);
@@ -654,7 +724,7 @@ mod tests {
     fn blit_fit_adds_letterbox_bars() {
         let src = vec![255u8, 0, 0, 255].repeat(4 * 2); // 4x2 wide red
         let mut dst = vec![99u8; 4 * 4 * 4];
-        blit_rgba_to_bgra(&src, 4, 2, &mut dst, 4, 4, ScaleMode::Fit);
+        blit_pixels_to_bgra(&src, 4, 2, false, &mut dst, 4, 4, ScaleMode::Fit);
         // Top row should be black bar (B=0,G=0,R=0,A=0 from fill(0))
         assert_eq!(&dst[0..4], &[0, 0, 0, 0]);
         // Middle row should be red in BGRA

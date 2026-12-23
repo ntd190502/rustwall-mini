@@ -6,6 +6,7 @@ mod desktop;
 mod occlusion;
 mod render;
 mod tray;
+mod video;
 
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
@@ -169,7 +170,9 @@ where
     F: FnOnce(&mut AppState) -> R,
 {
     APP_STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
+        // Use try_borrow_mut so re-entrant Win32 messages pumped by COM / Media Foundation /
+        // modal dialogs (e.g. WM_PAINT during MFCreateSourceReaderFromURL) never panic.
+        let mut guard = cell.try_borrow_mut().ok()?;
         let state = guard.as_mut()?;
         Some(f(state))
     })
@@ -215,6 +218,14 @@ impl AppState {
         }
     }
 
+    fn min_step_ms(&self) -> u32 {
+        if self.config.max_fps == 0 {
+            0
+        } else {
+            1000 / self.config.max_fps.max(1)
+        }
+    }
+
     fn load_media(&mut self, path: &PathBuf) {
         match WallpaperMedia::open(path) {
             Ok(mut media) => {
@@ -225,7 +236,7 @@ impl AppState {
                     media.height,
                     media.is_static()
                 ));
-                match media.next_frame() {
+                match media.next_frame(self.min_step_ms()) {
                     Ok(info) => {
                         let pw = self.presenter.width;
                         let ph = self.presenter.height;
@@ -274,6 +285,7 @@ impl AppState {
             self.stop_frame_timer();
             return;
         }
+        let min_step_ms = self.min_step_ms();
         let Some(media) = self.media.as_mut() else {
             self.stop_frame_timer();
             return;
@@ -297,7 +309,7 @@ impl AppState {
             log_line("INFO: desktop visible -> resumed rendering");
         }
 
-        match media.next_frame() {
+        match media.next_frame(min_step_ms) {
             Ok(info) => {
                 let pw = self.presenter.width;
                 let ph = self.presenter.height;
@@ -685,12 +697,19 @@ fn main() {
     let taken = APP_STATE.with(|cell| cell.borrow_mut().take());
     if let Some(app) = taken {
         app.stop_frame_timer();
+        let wallpaper_hwnd = app.wallpaper_hwnd;
+        let controller_hwnd = app.controller_hwnd;
+        let progman = app.desktop.progman;
+        let parent = app.desktop.parent;
+        // Drop app (and IMFSourceReader) BEFORE calling MFShutdown.
+        drop(app);
         unsafe {
-            DestroyWindow(app.wallpaper_hwnd);
-            DestroyWindow(app.controller_hwnd);
+            DestroyWindow(wallpaper_hwnd);
+            DestroyWindow(controller_hwnd);
         }
-        app.desktop.restore();
+        desktop::restore_desktop(progman, parent);
     }
+    video::shutdown_mf();
 
     if !mutex_handle.is_null() {
         unsafe { CloseHandle(mutex_handle) };

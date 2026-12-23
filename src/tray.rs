@@ -239,7 +239,7 @@ pub fn show_context_menu(hwnd: HWND, cfg: &Config, paused: bool) {
 }
 
 pub fn pick_image_file(owner: HWND) -> Option<PathBuf> {
-    let filter: Vec<u16> = "Animated & Images (*.gif;*.webp;*.png;*.jpg)\0*.gif;*.webp;*.png;*.jpg;*.jpeg\0All Files (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "Animated & Video (*.gif;*.webp;*.mp4;*.png;*.jpg)\0*.gif;*.webp;*.mp4;*.m4v;*.mov;*.png;*.jpg;*.jpeg\0All Files (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
     let mut file_buf = vec![0u16; 1024];
