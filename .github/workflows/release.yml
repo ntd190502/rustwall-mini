@@ -1,0 +1,39 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Run unit tests
+        run: cargo test --locked
+      - name: Build static release binary
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Rename binary
+        shell: pwsh
+        run: |
+          Copy-Item target/x86_64-pc-windows-msvc/release/rustwall-mini.exe rustwall-mini-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustwall-mini-windows-x86_64
+          path: rustwall-mini-x86_64.exe
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: rustwall-mini-x86_64.exe
